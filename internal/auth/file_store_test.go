@@ -6,6 +6,15 @@ import (
 	"testing"
 )
 
+func privateTokenFixtureDir(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "oauth")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func writeFileStore(t *testing.T, store FileStore, account, state string) {
 	t.Helper()
 	if err := store.Set(t.Context(), account, state); err != nil {
@@ -79,7 +88,7 @@ func checkFileStorePrivateReplaced(t *testing.T, path string) {
 }
 
 func TestFileStoreRejectsSymlinksAndWritableDirectories(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTokenFixtureDir(t)
 	store := FileStore{Path: filepath.Join(dir, "tokens.json")}
 	if err := store.Set(t.Context(), "account", "fixture-state"); err != nil {
 		t.Fatal(err)

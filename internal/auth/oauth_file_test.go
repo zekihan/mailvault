@@ -23,7 +23,7 @@ type missingCorruptCase struct {
 
 func runMissingCorruptCase(t *testing.T, server *httptest.Server, tc missingCorruptCase) {
 	t.Helper()
-	store := FileStore{Path: filepath.Join(t.TempDir(), "token.json")}
+	store := FileStore{Path: filepath.Join(privateTokenFixtureDir(t), "token.json")}
 	if tc.content != "" {
 		if err := os.WriteFile(store.Path, []byte(tc.content), 0o600); err != nil {
 			t.Fatal(err)
