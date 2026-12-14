@@ -85,7 +85,7 @@ func TestFileTokenProviderPersistsSuccessfulRefresh(t *testing.T) {
 			http.Error(w, "invalid fixture request", http.StatusBadRequest)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(tokenResponse{AccessToken: newAccess, RefreshToken: newRefresh, ExpiresIn: 3600})
+		writeJSON(t, w, tokenResponse{AccessToken: newAccess, RefreshToken: newRefresh, ExpiresIn: 3600})
 	}))
 	defer server.Close()
 
