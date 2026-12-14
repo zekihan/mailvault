@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -10,12 +9,13 @@ import (
 	"testing"
 )
 
-func newLoginValidationServer() *httptest.Server {
+func newLoginValidationServer(t *testing.T) *httptest.Server {
+	t.Helper()
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/devicecode" {
-			_ = json.NewEncoder(w).Encode(map[string]any{"device_code": "device", "user_code": "code", "verification_uri": "https://example.invalid", "expires_in": 60, "interval": 1})
+			writeJSON(t, w, map[string]any{"device_code": "device", "user_code": "code", "verification_uri": "https://example.invalid", "expires_in": 60, "interval": 1})
 		} else {
-			_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600})
+			writeJSON(t, w, map[string]any{"access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600})
 		}
 	}))
 }
@@ -81,7 +81,7 @@ func TestDeviceLoginValidatesBeforeReplacingCredentials(t *testing.T) {
 			name = "rejected"
 		}
 		t.Run(name, func(t *testing.T) {
-			fixture := &loginValidationFixture{server: newLoginValidationServer()}
+			fixture := &loginValidationFixture{server: newLoginValidationServer(t)}
 			defer fixture.server.Close()
 			cfg := fixture.open(t, reject)
 			var output strings.Builder

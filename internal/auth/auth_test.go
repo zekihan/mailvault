@@ -284,12 +284,19 @@ func TestCanceledTokenLookupDoesNotWaitForProviderGate(t *testing.T) {
 	}
 }
 
+func writeJSON(t *testing.T, w http.ResponseWriter, value any) {
+	t.Helper()
+	if err := json.NewEncoder(w).Encode(value); err != nil {
+		t.Errorf("encode fixture response: %v", err)
+	}
+}
+
 func TestDeviceLoginHonorsCancellation(t *testing.T) {
 	started := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/devicecode") {
 			close(started)
-			_ = json.NewEncoder(w).Encode(map[string]any{"device_code": "synthetic-device-code", "user_code": "ABCD-EFGH", "verification_uri": "https://example.invalid/device", "expires_in": 60, "interval": 30})
+			writeJSON(t, w, map[string]any{"device_code": "synthetic-device-code", "user_code": "ABCD-EFGH", "verification_uri": "https://example.invalid/device", "expires_in": 60, "interval": 30})
 			return
 		}
 		t.Error("token polling should not run after cancellation")
@@ -336,7 +343,7 @@ func TestOAuthRequestsDoNotFollowRedirects(t *testing.T) {
 
 func TestRefreshPreservesRefreshTokenWhenRotationOmitted(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "synthetic-access", "expires_in": 3600})
+		writeJSON(t, w, map[string]any{"access_token": "synthetic-access", "expires_in": 3600})
 	}))
 	defer server.Close()
 	store := memoryStore{}
@@ -376,7 +383,7 @@ func (fixture *loopbackTokenFixture) handle(t *testing.T) http.Handler {
 			t.Errorf("unexpected token form: %v", r.Form)
 		}
 		fixture.gotVerifier = r.Form.Get("code_verifier")
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "fixture-access", "refresh_token": "fixture-refresh", "expires_in": 3600})
+		writeJSON(t, w, map[string]any{"access_token": "fixture-access", "refresh_token": "fixture-refresh", "expires_in": 3600})
 	})
 }
 
