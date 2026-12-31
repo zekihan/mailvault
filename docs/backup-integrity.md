@@ -15,7 +15,7 @@ mailvault repair --source <source> --target <target> --apply \
   [--config <path>] [--state-dir <directory>] [--json]
 ```
 
-Repair requires `--apply`; there is no separate repair dry-run flag. Run `verify` first to preview the target's current integrity. Repair writes corrected messages to the selected target, then checks that the requested source-target manifest is healthy. Messages that are missing from the source cannot be reconstructed and remain unresolved.
+Repair requires `--apply`. Run `verify` first to preview the target's current integrity. Repair writes corrected messages to the selected target, then checks that the requested source-target manifest is healthy. If a message returns under a new UID, repair can reconnect its old manifest entry to a verified copy of the same bytes in a compatible location. A message missing from both the source and the backup remains unresolved.
 
 Maildir, mbox, and S3 targets support verification and repair. The target must be readable for verification and writable for repair. S3 verification lists and reads objects; it does not create a bucket. Repair stores a replacement as a new object or message, retaining damaged data for investigation.
 

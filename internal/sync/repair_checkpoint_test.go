@@ -110,3 +110,87 @@ func TestRepairCommitsHistoryAndManifestTogether(t *testing.T) {
 		})
 	}
 }
+
+func TestRepairReconcilesByteIdenticalMessageUnderNewUID(t *testing.T) {
+	for _, damage := range []string{"missing", "corrupt"} {
+		t.Run(damage, func(t *testing.T) {
+			fixture := newRepairFixture(t)
+			msg := fixture.source.messages[0]
+			msg.Flags = []string{"before"}
+			assertStats(t, fixture.run(t), 1, 0, 0)
+			original := fixture.locator(t)
+			var err error
+			if damage == "missing" {
+				err = os.Remove(original)
+			} else {
+				err = os.WriteFile(original, []byte("damaged fixture"), 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg.UID = "7"
+			msg.Flags = []string{"after"}
+			assertStats(t, fixture.run(t, WithRepair(true)), 1, 0, 0)
+			ctx := t.Context()
+			key := fixture.targetKey(t)
+			entries, err := fixture.store.BackupMessages(ctx, key)
+			if err != nil || len(entries) != 2 || entries[0].Locator != entries[1].Locator ||
+				len(entries[0].Flags) != 1 || entries[0].Flags[0] != "before" || len(entries[1].Flags) != 1 || entries[1].Flags[0] != "after" {
+				t.Fatalf("recovered aliases: %+v, %v", entries, err)
+			}
+			history, err := fixture.store.SupersededBackupObjects(ctx, key)
+			wantHistory := 0
+			if damage == "corrupt" {
+				wantHistory = 1
+			}
+			if err != nil || len(history) != wantHistory {
+				t.Fatalf("repair history: %+v, %v", history, err)
+			}
+			assertStats(t, fixture.run(t, WithRepair(true)), 0, 1, 0)
+		})
+	}
+}
+
+func TestRepairRejectsNewUIDInDifferentPreservedFolder(t *testing.T) {
+	fixture := newRepairFixture(t)
+	fixture.cfg.Targets[0].Config["preserve_folders"] = true
+	fixture.cfg.Sources[0].Folders = []string{"INBOX", "Sent"}
+	assertStats(t, fixture.run(t), 1, 0, 0)
+	if err := os.Remove(fixture.locator(t)); err != nil {
+		t.Fatal(err)
+	}
+	msg := fixture.source.messages[0]
+	msg.UID, msg.Folder = "7", "Sent"
+	stats := runReceiptTestEngine(t.Context(), t, fixture.cfg, fixture.store, fixture.registry, WithRepair(true))
+	assertStats(t, stats, 1, 0, 1)
+	entries, err := fixture.store.BackupMessages(t.Context(), fixture.targetKey(t))
+	if err != nil || len(entries) != 2 || entries[0].Locator == entries[1].Locator {
+		t.Fatalf("cross-folder aliases: %+v, %v", entries, err)
+	}
+}
+
+func TestRepairResumesNewUIDAfterAliasCommitFailure(t *testing.T) {
+	fixture := newRepairFixture(t)
+	assertStats(t, fixture.run(t), 1, 0, 0)
+	original := fixture.locator(t)
+	if err := os.WriteFile(original, []byte("damaged fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture.source.messages[0].UID = "7"
+	execCheckpointSQL(t, fixture.statePath, "CREATE TRIGGER fail_history BEFORE INSERT ON superseded_backup_objects BEGIN SELECT RAISE(ABORT, 'forced history failure'); END")
+	ctx := t.Context()
+	stats := runReceiptTestEngine(ctx, t, fixture.cfg, fixture.store, fixture.registry, WithRepair(true))
+	assertStats(t, stats, 1, 0, 1)
+	key := fixture.targetKey(t)
+	before, err := fixture.store.BackupMessages(ctx, key)
+	if err != nil || len(before) != 2 || before[0].Locator == before[1].Locator {
+		t.Fatalf("old alias moved before history committed: %+v, %v", before, err)
+	}
+	execCheckpointSQL(t, fixture.statePath, "DROP TRIGGER fail_history")
+	assertStats(t, fixture.run(t, WithRepair(true)), 0, 1, 0)
+	after, err := fixture.store.BackupMessages(ctx, key)
+	if err != nil || len(after) != 2 || after[0].Locator != before[1].Locator || after[1].Locator != before[1].Locator {
+		t.Fatalf("retry failed to reuse the first verified copy: %+v, %v", after, err)
+	}
+	assertMaildirObjectCount(ctx, t, fixture.root, 2)
+}
