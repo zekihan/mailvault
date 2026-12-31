@@ -8,6 +8,47 @@ import (
 	"github.com/zekihan/mailvault/internal/plugins"
 )
 
+type repairRecord struct {
+	locator string
+	hash    string
+}
+
+// The mbox listing includes a framing LF when the original message lacked a
+// final newline. Use the recorded raw length only for a matching record extent.
+func (engine *SyncEngine) repairRecordResolver(ctx context.Context, tgt plugins.Target) (func(string) repairRecord, error) {
+	matcher, ok := tgt.(interface {
+		CanonicalBackupLocator(locator string) string
+		BackupLocatorsEquivalent(current, recorded string) bool
+	})
+	if !ok {
+		return func(locator string) repairRecord { return repairRecord{locator: locator} }, nil
+	}
+	entries, err := engine.stateStore.BackupMessages(ctx, plugins.TargetStateKey(tgt))
+	if err != nil {
+		return nil, err
+	}
+	records := make(map[string]repairRecord, len(entries))
+	for i := range entries {
+		entry := &entries[i]
+		key := matcher.CanonicalBackupLocator(entry.Locator)
+		record := repairRecord{locator: entry.Locator, hash: entry.RawSHA256}
+		if prior, exists := records[key]; exists && prior != record {
+			record = repairRecord{}
+		}
+		records[key] = record
+	}
+	return func(current string) repairRecord {
+		record, found := records[matcher.CanonicalBackupLocator(current)]
+		if !found {
+			return repairRecord{locator: current}
+		}
+		if !matcher.BackupLocatorsEquivalent(current, record.locator) {
+			return repairRecord{}
+		}
+		return record
+	}, nil
+}
+
 func checkRepairEntry(ctx context.Context, reader plugins.TargetBackupReader, entry *plugins.BackupMessage) error {
 	msg, err := reader.ReadBackupMessage(ctx, entry.Locator)
 	if err != nil {

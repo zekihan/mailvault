@@ -828,7 +828,7 @@ func (engine *SyncEngine) findBackupByHash(ctx context.Context, tgt plugins.Targ
 	index, loaded := engine.repairCache[tgt.Name()]
 	if !loaded {
 		var err error
-		index, err = buildRepairIndex(ctx, tgt, reader)
+		index, err = engine.buildRepairIndex(ctx, tgt, reader)
 		if err != nil {
 			engine.repairCacheMu.Unlock()
 			return "", false, err
@@ -841,21 +841,32 @@ func (engine *SyncEngine) findBackupByHash(ctx context.Context, tgt plugins.Targ
 	return locator, found, nil
 }
 
-func buildRepairIndex(ctx context.Context, tgt plugins.Target, reader plugins.TargetBackupReader) (map[string]string, error) {
+func (engine *SyncEngine) buildRepairIndex(ctx context.Context, tgt plugins.Target, reader plugins.TargetBackupReader) (map[string]string, error) {
+	resolve, err := engine.repairRecordResolver(ctx, tgt)
+	if err != nil {
+		return nil, err
+	}
 	index := make(map[string]string)
-	err := plugins.WalkBackupMessages(ctx, reader, func(entry plugins.BackupMessage) error {
-		stored, err := reader.ReadBackupMessage(ctx, entry.Locator)
+	err = plugins.WalkBackupMessages(ctx, reader, func(entry plugins.BackupMessage) error {
+		record := resolve(entry.Locator)
+		if record.locator == "" {
+			return nil
+		}
+		stored, err := reader.ReadBackupMessage(ctx, record.locator)
 		if err != nil {
 			if errors.Is(err, plugins.ErrBackupMessageMissing) || errors.Is(err, plugins.ErrBackupMessageCorrupt) {
 				return nil
 			}
-			return fmt.Errorf("read %q: %w", entry.Locator, err)
+			return fmt.Errorf("read %q: %w", record.locator, err)
 		}
 		if matcher, ok := tgt.(backupFolderMatcher); ok && !matcher.BackupLocatorMatchesFolder(entry.Locator, stored.Folder) {
 			return nil
 		}
 		storedHash := dedup.ComputeContentHash(stored.Raw)
-		index[targetDeliveryIdentity(tgt, stored, "hash:"+storedHash)] = entry.Locator
+		if record.hash != "" && record.hash != storedHash {
+			return nil
+		}
+		index[targetDeliveryIdentity(tgt, stored, "hash:"+storedHash)] = record.locator
 		return nil
 	})
 	if err != nil {
