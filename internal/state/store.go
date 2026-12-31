@@ -112,18 +112,18 @@ func (store *Store) UpsertFolderState(ctx context.Context, sourceName, folder st
 	return err
 }
 
+const markMessageFetchedSQL = `INSERT INTO messages (source_name, folder, uid, message_id, content_hash, size, internal_date, fetched_at)
+	VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+	ON CONFLICT(source_name, folder, uid) DO UPDATE SET
+		message_id = excluded.message_id,
+		content_hash = excluded.content_hash,
+		size = excluded.size,
+		internal_date = excluded.internal_date,
+		fetched_at = CURRENT_TIMESTAMP`
+
 // MarkMessageFetched records that a message has been fetched.
 func (store *Store) MarkMessageFetched(ctx context.Context, sourceName, folder, uid, messageID, contentHash string, size int64, internalDate string) error {
-	_, err := store.db.ExecContext(ctx, `
-		INSERT INTO messages (source_name, folder, uid, message_id, content_hash, size, internal_date, fetched_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-		ON CONFLICT(source_name, folder, uid) DO UPDATE SET
-			message_id = excluded.message_id,
-			content_hash = excluded.content_hash,
-			size = excluded.size,
-			internal_date = excluded.internal_date,
-			fetched_at = CURRENT_TIMESTAMP
-	`, sourceName, folder, uid, messageID, contentHash, size, internalDate)
+	_, err := store.db.ExecContext(ctx, markMessageFetchedSQL, sourceName, folder, uid, messageID, contentHash, size, internalDate)
 	return err
 }
 
@@ -283,10 +283,29 @@ func (store *Store) DeliveryExists(ctx context.Context, target, identity string)
 	return err == nil, err
 }
 
+const markDeliveredSQL = `INSERT OR IGNORE INTO deliveries(target_name,identity,source_name,folder,uid) VALUES(?,?,?,?,?)`
+
 // MarkDelivered records successful delivery to a target.
 func (store *Store) MarkDelivered(ctx context.Context, target, identity, source, folder, uid string) error {
-	_, err := store.db.ExecContext(ctx, `INSERT OR IGNORE INTO deliveries(target_name,identity,source_name,folder,uid) VALUES(?,?,?,?,?)`, target, identity, source, folder, uid)
+	_, err := store.db.ExecContext(ctx, markDeliveredSQL, target, identity, source, folder, uid)
 	return err
+}
+
+// RecordDelivery commits the receipt and fetched metadata together. A receipt
+// alone would cause the next sync to skip the failed metadata write.
+func (store *Store) RecordDelivery(ctx context.Context, target, identity string, msg *MessageRecord) error {
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback is cleanup; the commit path reports the real failure
+	if _, err := tx.ExecContext(ctx, markDeliveredSQL, target, identity, msg.SourceName, msg.Folder, msg.UID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, markMessageFetchedSQL, msg.SourceName, msg.Folder, msg.UID, msg.MessageID, msg.ContentHash, msg.Size, msg.InternalDate); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (store *Store) cleanOldMessages(ctx context.Context, now time.Time, olderThan time.Duration) (int64, error) {

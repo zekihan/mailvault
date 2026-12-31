@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	defaultMaxRetries  = 3
-	defaultConcurrency = 5
+	defaultMaxRetries         = 3
+	defaultConcurrency        = 5
+	manifestCheckpointTimeout = 5 * time.Second
 )
 
 // SyncEngine coordinates the sync process between sources and targets.
@@ -674,7 +675,11 @@ func (engine *SyncEngine) writeRepairTarget(ctx context.Context, tgt plugins.Tar
 
 func (engine *SyncEngine) persistWriteDelivery(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, stateTarget, identity, contentHash, locator string, result *SyncResult) bool {
 	if locator != "" {
-		if err := engine.stateStore.RecordBackupMessage(ctx, &plugins.BackupMessage{Source: src.Name(), Target: stateTarget, Scope: targetReceiptScope(tgt, msg.UIDScope), Folder: msg.Folder, UID: backupMessageUID(msg, contentHash), Locator: locator, RawSHA256: contentHash, Flags: append([]string(nil), msg.Flags...), InternalDate: msg.InternalDate}); err != nil {
+		// The target has already published the copy. Give its locator a bounded
+		// chance to reach SQLite even if cancellation arrived during the write.
+		checkpointCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), manifestCheckpointTimeout)
+		defer cancel()
+		if err := engine.stateStore.RecordBackupMessage(checkpointCtx, &plugins.BackupMessage{Source: src.Name(), Target: stateTarget, Scope: targetReceiptScope(tgt, msg.UIDScope), Folder: msg.Folder, UID: backupMessageUID(msg, contentHash), Locator: locator, RawSHA256: contentHash, Flags: append([]string(nil), msg.Flags...), InternalDate: msg.InternalDate}); err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("persist backup manifest: %w", err))
 			return true
 		}
@@ -738,10 +743,10 @@ func (engine *SyncEngine) syncMessage(ctx context.Context, src plugins.Source, t
 }
 
 func (engine *SyncEngine) recordDelivery(ctx context.Context, sourceName, stateTarget, identity string, msg *plugins.Message, contentHash string) error {
-	return errors.Join(
-		engine.stateStore.MarkDelivered(ctx, stateTarget, identity, sourceName, msg.Folder, msg.UID),
-		engine.stateStore.MarkMessageFetched(ctx, sourceName, msg.Folder, msg.UID, msg.MessageID, contentHash, msg.Size, msg.InternalDate),
-	)
+	return engine.stateStore.RecordDelivery(ctx, stateTarget, identity, &state.MessageRecord{
+		SourceName: sourceName, Folder: msg.Folder, UID: msg.UID, MessageID: msg.MessageID,
+		ContentHash: contentHash, Size: msg.Size, InternalDate: msg.InternalDate,
+	})
 }
 
 func (engine *SyncEngine) recordBackupAlias(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, rawHash string) error {

@@ -71,6 +71,14 @@ messages may need to be retrieved again on later filtered runs.
 IMAP folder UIDVALIDITY, UIDNEXT, and available MODSEQ values are recorded as
 server observations. Download decisions use per-target receipts, not a global
 high-water mark that could skip failed deliveries or holes left by date filters.
+
+After a target confirms a write, Mailvault gives the manifest update a separate
+five-second timeout so cancellation can still leave a resumable checkpoint.
+Delivery receipts and fetched-message metadata commit together. If that step
+fails, the next sync can reuse the saved copy. An abrupt process exit or failed
+manifest write can still leave an untracked copy. Use `verify` and `repair` to
+reconcile it.
+
 IMAP sources retry the initial connection when the server is not yet reachable:
 dial failures, refused or reset connections, TLS/STARTTLS handshakes, greetings
 and logins that fail at the transport level or with `NO [UNAVAILABLE]` back off
