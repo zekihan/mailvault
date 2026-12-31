@@ -14,28 +14,26 @@ import (
 )
 
 type repairFixture struct {
-	root     string
-	store    *state.Store
-	cfg      *config.Config
-	registry *plugins.Registry
-	source   *fixtureSource
+	root      string
+	statePath string
+	store     *state.Store
+	cfg       *config.Config
+	registry  *plugins.Registry
+	source    *fixtureSource
 }
 
 func newRepairFixture(t *testing.T) *repairFixture {
 	t.Helper()
 	root := physicalTempDir(t)
-	store, err := state.NewStore(t.Context(), filepath.Join(physicalTempDir(t), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = store.Close() })
+	statePath := filepath.Join(physicalTempDir(t), "state.db")
+	store := openReceiptTestStore(t.Context(), t, statePath)
 	raw := []byte("Subject: original\r\n\r\ncomplete message\r\n")
 	source := &fixtureSource{name: "account", messages: []*plugins.Message{{UID: "1", UIDScope: "generation", Folder: "INBOX", Raw: raw}}}
 	cfg := &config.Config{Sources: []config.SourceConfig{{Name: "account", Type: "fixture", Folders: []string{"INBOX"}}}, Targets: []config.TargetConfig{{Name: "local", Type: "maildir", Config: map[string]any{"path": root}}}, Pairs: []config.PairConfig{{Source: "account", Targets: []string{"local"}}}}
 	registry := plugins.NewRegistry()
 	registry.RegisterSource("fixture", func(map[string]any) (plugins.Source, error) { return source, nil })
 	registry.RegisterTarget("maildir", target.NewMaildirTarget)
-	return &repairFixture{root: root, store: store, cfg: cfg, registry: registry, source: source}
+	return &repairFixture{root: root, statePath: statePath, store: store, cfg: cfg, registry: registry, source: source}
 }
 
 func (fixture *repairFixture) run(t *testing.T, options ...SyncOption) *SyncStats {
@@ -51,14 +49,19 @@ func (fixture *repairFixture) run(t *testing.T, options ...SyncOption) *SyncStat
 	return stats
 }
 
-func (fixture *repairFixture) locator(t *testing.T) string {
+func (fixture *repairFixture) targetKey(t *testing.T) string {
 	t.Helper()
 	currentTarget, createErr := target.NewMaildirTarget(fixture.cfg.Targets[0].Config)
 	if createErr != nil {
 		t.Fatal(createErr)
 	}
 	mustAssert[interface{ SetName(name string) }](t, currentTarget).SetName("local")
-	entries, err := fixture.store.BackupMessages(t.Context(), plugins.TargetStateKey(currentTarget))
+	return plugins.TargetStateKey(currentTarget)
+}
+
+func (fixture *repairFixture) locator(t *testing.T) string {
+	t.Helper()
+	entries, err := fixture.store.BackupMessages(t.Context(), fixture.targetKey(t))
 	if err != nil || len(entries) != 1 {
 		t.Fatalf("manifest: %+v %v", entries, err)
 	}

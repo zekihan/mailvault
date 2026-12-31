@@ -133,3 +133,61 @@ func TestRepairedTruncatedMboxVerifiesAndRestores(t *testing.T) {
 		})
 	}
 }
+
+func TestMboxRepairRespectsRecordedFinalNewline(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		extra string
+		want  int
+	}{
+		{"same bytes", "", 1},
+		{"different final newline", "\n", 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			previous := stateDir
+			stateDir = physicalTempDir(t)
+			t.Cleanup(func() { stateDir = previous })
+			ctx := t.Context()
+			store, err := state.NewStore(ctx, filepath.Join(stateDir, "state.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			path := filepath.Join(physicalTempDir(t), "archive.mbox")
+			const raw = "Subject: delivery\n\nlast line"
+			source := &mboxRepairSource{message: &plugins.Message{UID: "1", UIDScope: "generation", Folder: "INBOX", Raw: []byte(raw)}}
+			cfg := &config.Config{
+				Sources: []config.SourceConfig{{Name: "account", Type: "fixture", Folders: []string{"INBOX"}}},
+				Targets: []config.TargetConfig{{Name: "archive", Type: "mbox", Config: map[string]any{"path": path}}},
+				Pairs:   []config.PairConfig{{Source: "account", Targets: []string{"archive"}}},
+			}
+			registry := plugins.NewRegistry()
+			registry.RegisterSource("fixture", func(map[string]any) (plugins.Source, error) { return source, nil })
+			registry.RegisterTarget("mbox", target.NewMboxTarget)
+			runMboxRepairSync(ctx, t, cfg, registry, store)
+			source.message = &plugins.Message{UID: "2", UIDScope: "generation", Folder: "INBOX", Raw: []byte(raw + test.extra)}
+			runMboxRepairSync(ctx, t, cfg, registry, store, mailvaultsync.WithRepair(true))
+			backup, err := registry.CreateTarget("mbox", map[string]any{"name": "archive", "path": path})
+			if err != nil {
+				t.Fatal(err)
+			}
+			reader := mustAssert[plugins.TargetBackupReader](t, backup)
+			key := plugins.TargetStateKey(backup)
+			report, err := verifyTargetWithStateTarget(ctx, "archive", key, reader)
+			want := verificationReport{Target: "archive", Scanned: test.want, Verified: test.want}
+			if err != nil || report != want {
+				t.Fatalf("verify after repair: %+v, %v, want %+v", report, err, want)
+			}
+			manifest, err := store.BackupMessages(ctx, key)
+			if err != nil || len(manifest) != 2 {
+				t.Fatalf("manifest: %+v, %v", manifest, err)
+			}
+			for i, expected := range []string{raw, raw + test.extra} {
+				msg, err := reader.ReadBackupMessage(ctx, manifest[i].Locator)
+				if err != nil || string(msg.Raw) != expected {
+					t.Fatalf("wrong bytes for UID %s: %v", manifest[i].UID, err)
+				}
+			}
+		})
+	}
+}

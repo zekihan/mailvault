@@ -221,6 +221,15 @@ func (target *MaildirTarget) DeliveryIdentity(msg *plugins.Message, identity str
 	return identity + "\x00folder:" + msg.Folder
 }
 
+// BackupLocatorMatchesFolder checks the physical layout of an earlier copy.
+// Its source folder is recorded even when it was written to a flat Maildir.
+func (target *MaildirTarget) BackupLocatorMatchesFolder(locator, folder string) bool {
+	if !target.preserveFolders {
+		folder = ""
+	}
+	return maildirFolder(".", filepath.FromSlash(locator)) == folder
+}
+
 // ReceiptScope separates incremental receipts when preservation settings change.
 func (target *MaildirTarget) ReceiptScope() string {
 	if !target.preserveFolders && !target.preserveFlags {

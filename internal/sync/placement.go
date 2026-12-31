@@ -35,3 +35,27 @@ func targetDeliveryIdentity(target plugins.Target, msg *plugins.Message, identit
 	}
 	return identity
 }
+
+type backupFolderMatcher interface {
+	BackupLocatorMatchesFolder(locator, folder string) bool
+}
+
+func matchesBackupPlacement(target plugins.Target, alias, candidate *plugins.BackupMessage, identity string, delivered bool) bool {
+	if candidate.Locator == "" {
+		return false
+	}
+	// A receipt proves delivery under the active policy even when the other
+	// message belongs to a different mailbox generation. Without that receipt,
+	// require the same scope before reusing a placement-specific checkpoint.
+	if !delivered && candidate.Scope != alias.Scope &&
+		(strings.HasPrefix(candidate.Scope, "placement:") || strings.HasPrefix(alias.Scope, "placement:")) {
+		return false
+	}
+	if matcher, ok := target.(backupFolderMatcher); ok {
+		if strings.HasPrefix(candidate.Scope, "placement:") != strings.HasPrefix(alias.Scope, "placement:") ||
+			!matcher.BackupLocatorMatchesFolder(candidate.Locator, alias.Folder) {
+			return false
+		}
+	}
+	return targetDeliveryIdentity(target, &plugins.Message{Folder: candidate.Folder}, "hash:"+alias.RawSHA256) == identity
+}

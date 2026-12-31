@@ -292,28 +292,38 @@ func printStats(stats *sync.SyncStats) error {
 		return enc.Encode(stats)
 	}
 
-	fmt.Printf("Sync completed in %v\n", stats.Duration.Round(time.Millisecond))
-	fmt.Printf("Sources: %d, Targets: %d, Pairs: %d\n", stats.TotalSources, stats.TotalTargets, stats.TotalPairs)
-	fmt.Printf("Messages: %d fetched, %d written, %d skipped, %d errors\n",
-		stats.TotalFetched, stats.TotalWritten, stats.TotalSkipped, stats.TotalErrors)
+	var writeErr error
+	printf := func(format string, args ...any) {
+		if writeErr == nil {
+			_, writeErr = fmt.Printf(format, args...)
+		}
+	}
+	mode, written := "Sync", "written"
+	if dryRun {
+		mode, written = "Dry run", "would be written"
+	}
+	printf("%s completed in %v\n", mode, stats.Duration.Round(time.Millisecond))
+	printf("Sources: %d, Targets: %d, Pairs: %d\n", stats.TotalSources, stats.TotalTargets, stats.TotalPairs)
+	printf("Messages: %d fetched, %d %s, %d skipped, %d errors\n",
+		stats.TotalFetched, stats.TotalWritten, written, stats.TotalSkipped, stats.TotalErrors)
 
 	for _, result := range stats.Results {
 		status := "OK"
 		if len(result.Errors) > 0 {
 			status = "ERROR"
 		}
-		fmt.Printf("  %s -> %s: %s (%d fetched, %d written, %d skipped, %d errors, %v)\n",
+		printf("  %s -> %s: %s (%d fetched, %d %s, %d skipped, %d errors, %v)\n",
 			result.SourceName, result.TargetName, status,
-			result.MessagesFetched, result.MessagesWritten, result.MessagesSkipped,
+			result.MessagesFetched, result.MessagesWritten, written, result.MessagesSkipped,
 			len(result.Errors), result.Duration.Round(time.Millisecond))
 		for _, err := range result.Errors {
-			fmt.Printf("    ERROR: %v\n", err)
+			printf("    ERROR: %v\n", err)
 		}
 	}
 	for _, message := range stats.FinalizationErrors {
-		fmt.Printf("  ERROR: %s\n", message)
+		printf("  ERROR: %s\n", message)
 	}
-	return nil
+	return writeErr
 }
 
 func runValidateConfig(cmd *cobra.Command, args []string) error {

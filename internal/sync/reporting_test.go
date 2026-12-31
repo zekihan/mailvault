@@ -12,6 +12,17 @@ import (
 	"github.com/zekihan/mailvault/internal/plugins"
 )
 
+func TestTotalPairsCountsEachSourceTargetResult(t *testing.T) {
+	fixture := newEngineFixture(t)
+	fixture.source.messages = fixture.source.messages[:1]
+	fixture.targets["second"].fail = true
+	stats := fixture.run(t, WithConcurrency(1))
+	assertStats(t, stats, 1, 0, 1)
+	if stats.TotalPairs != 2 || stats.TotalPairs != len(stats.Results) {
+		t.Fatalf("reported %d pairs for %d source-target results, want 2", stats.TotalPairs, len(stats.Results))
+	}
+}
+
 func TestJSONResultsRetainErrorMessages(t *testing.T) {
 	fixture := newEngineFixture(t)
 	fixture.source.messages = nil
