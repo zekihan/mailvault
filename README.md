@@ -64,6 +64,9 @@ POP3 uses stable UIDL identifiers to skip successful deliveries. Servers that
 explicitly reject UIDL fall back to full downloads and content deduplication.
 When several messages share a UIDL, Mailvault downloads those messages on each
 sync and deduplicates by content. Other UIDLs still use delivery receipts.
+For messages without a stable UIDL, the receipt uses the manifest's content key
+so metadata cleanup preserves the link. Sync and repair update older sequence
+receipts when they encounter the same content again.
 Malformed UIDL responses fail the sync rather than guessing message identities.
 POP3 date filtering uses the sender's Date header after retrieval, so excluded
 messages may need to be retrieved again on later filtered runs.

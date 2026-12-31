@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/zekihan/mailvault/internal/plugins"
 )
@@ -88,4 +89,34 @@ func TestCancellationAfterWriteKeepsManifestCheckpoint(t *testing.T) {
 	if backup.writes != 1 {
 		t.Fatalf("target received %d writes across cancellation and retry", backup.writes)
 	}
+}
+
+func TestUnstableUIDReceiptSurvivesMetadataCleanup(t *testing.T) {
+	ctx := t.Context()
+	fixture := newRepairFixture(t)
+	msg := fixture.source.messages[0]
+	msg.UIDScope = ""
+	msg.UID = "sequence:1"
+	assertStats(t, fixture.run(t), 1, 0, 0)
+	execCheckpointSQL(t, fixture.statePath, "UPDATE messages SET fetched_at=datetime('now','-48 hours')")
+	count, err := fixture.store.CleanOldMessages(ctx, 24*time.Hour)
+	if err != nil || count != 1 {
+		t.Fatalf("pruned %d metadata rows, %v", count, err)
+	}
+	key := fixture.targetKey(t)
+	legacy, err := fixture.store.LegacyBackupCandidates(ctx, key)
+	if err != nil || len(legacy) != 0 {
+		t.Errorf("complete manifest misclassified after cleanup: %+v, %v", legacy, err)
+	}
+	for _, repair := range []bool{false, true} {
+		// Older releases stored the transient sequence number in deliveries.
+		execCheckpointSQL(t, fixture.statePath, "UPDATE deliveries SET uid='sequence:1'")
+		msg.UID = "sequence:2"
+		assertStats(t, fixture.run(t, WithRepair(repair)), 0, 1, 0)
+		legacy, err = fixture.store.LegacyBackupCandidates(ctx, key)
+		if err != nil || len(legacy) != 0 {
+			t.Errorf("receipt unresolved after replay (repair=%t): %+v, %v", repair, legacy, err)
+		}
+	}
+	assertMaildirObjectCount(ctx, t, fixture.root, 1)
 }

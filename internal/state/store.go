@@ -283,7 +283,12 @@ func (store *Store) DeliveryExists(ctx context.Context, target, identity string)
 	return err == nil, err
 }
 
-const markDeliveredSQL = `INSERT OR IGNORE INTO deliveries(target_name,identity,source_name,folder,uid) VALUES(?,?,?,?,?)`
+// A repeated POP3 delivery can bind an older sequence-based receipt to the
+// content-keyed manifest after the message has moved in the listing.
+const markDeliveredSQL = `INSERT INTO deliveries(target_name,identity,source_name,folder,uid) VALUES(?,?,?,?,?)
+	ON CONFLICT(target_name,identity) DO UPDATE SET uid=excluded.uid
+	WHERE deliveries.source_name=excluded.source_name AND deliveries.folder=excluded.folder
+	AND deliveries.uid GLOB 'sequence:*' AND excluded.uid GLOB 'content:*'`
 
 // MarkDelivered records successful delivery to a target.
 func (store *Store) MarkDelivered(ctx context.Context, target, identity, source, folder, uid string) error {
@@ -293,13 +298,13 @@ func (store *Store) MarkDelivered(ctx context.Context, target, identity, source,
 
 // RecordDelivery commits the receipt and fetched metadata together. A receipt
 // alone would cause the next sync to skip the failed metadata write.
-func (store *Store) RecordDelivery(ctx context.Context, target, identity string, msg *MessageRecord) error {
+func (store *Store) RecordDelivery(ctx context.Context, target, identity, manifestUID string, msg *MessageRecord) error {
 	tx, err := store.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback is cleanup; the commit path reports the real failure
-	if _, err := tx.ExecContext(ctx, markDeliveredSQL, target, identity, msg.SourceName, msg.Folder, msg.UID); err != nil {
+	if _, err := tx.ExecContext(ctx, markDeliveredSQL, target, identity, msg.SourceName, msg.Folder, manifestUID); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, markMessageFetchedSQL, msg.SourceName, msg.Folder, msg.UID, msg.MessageID, msg.ContentHash, msg.Size, msg.InternalDate); err != nil {

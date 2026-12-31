@@ -757,7 +757,7 @@ func (engine *SyncEngine) syncMessage(ctx context.Context, src plugins.Source, t
 }
 
 func (engine *SyncEngine) recordDelivery(ctx context.Context, sourceName, stateTarget, identity string, msg *plugins.Message, contentHash string) error {
-	return engine.stateStore.RecordDelivery(ctx, stateTarget, identity, &state.MessageRecord{
+	return engine.stateStore.RecordDelivery(ctx, stateTarget, identity, backupMessageUID(msg, contentHash), &state.MessageRecord{
 		SourceName: sourceName, Folder: msg.Folder, UID: msg.UID, MessageID: msg.MessageID,
 		ContentHash: contentHash, Size: msg.Size, InternalDate: msg.InternalDate,
 	})
@@ -771,7 +771,13 @@ func (engine *SyncEngine) recordBackupAlias(ctx context.Context, src plugins.Sou
 		return err
 	}
 	alias.Locator = stored.Locator
-	return engine.stateStore.RecordBackupMessage(ctx, &alias)
+	if err := engine.stateStore.RecordBackupMessage(ctx, &alias); err != nil {
+		return err
+	}
+	if msg.UIDScope == "" {
+		return engine.stateStore.MarkDelivered(ctx, alias.Target, identity, alias.Source, alias.Folder, alias.UID)
+	}
+	return nil
 }
 
 func sameBackupKey(first, second *plugins.BackupMessage) bool {
