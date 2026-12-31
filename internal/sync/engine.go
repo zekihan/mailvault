@@ -774,6 +774,10 @@ func (engine *SyncEngine) recordBackupAlias(ctx context.Context, src plugins.Sou
 	if err != nil || !found {
 		return err
 	}
+	if engine.refreshFlags && engine.forceFetchAll && msg.UIDScope != "" && sameBackupKey(&stored, &alias) {
+		// Keep the previous flags until refreshMetadata checks the stored copy.
+		return nil
+	}
 	alias.Locator = stored.Locator
 	if err := engine.stateStore.RecordBackupMessage(ctx, &alias); err != nil {
 		return err

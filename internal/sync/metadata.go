@@ -13,6 +13,14 @@ func WithRefreshFlags(enabled bool) SyncOption {
 }
 
 func (engine *SyncEngine) refreshMetadata(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message) error {
+	if !engine.dryRun {
+		delivery := engine.lockDelivery(tgt)
+		if delivery == nil {
+			return fmt.Errorf("invalid delivery lock for %q", tgt.Name())
+		}
+		delivery.mu.Lock()
+		defer delivery.mu.Unlock()
+	}
 	entry, found, err := engine.stateStore.FindBackupMessage(ctx, src.Name(), plugins.TargetStateKey(tgt), targetReceiptScope(tgt, msg.UIDScope), msg.Folder, msg.UID)
 	if err != nil {
 		return err
@@ -23,13 +31,7 @@ func (engine *SyncEngine) refreshMetadata(ctx context.Context, src plugins.Sourc
 	if engine.dryRun {
 		return nil
 	}
-	value, _ := engine.deliveryLocks.LoadOrStore(tgt.Name(), &targetDelivery{seen: make(map[string]bool)})
-	delivery, ok := value.(*targetDelivery)
-	if !ok {
-		return fmt.Errorf("delivery lock for %q has unexpected type %T", tgt.Name(), value)
-	}
-	delivery.mu.Lock()
-	defer delivery.mu.Unlock()
+	previous := entry.Locator
 	if updater, ok := tgt.(interface {
 		UpdateBackupMetadata(ctx context.Context, entry *plugins.BackupMessage, flags []string) (string, error)
 	}); ok {
@@ -40,5 +42,5 @@ func (engine *SyncEngine) refreshMetadata(ctx context.Context, src plugins.Sourc
 		entry.Locator = locator
 	}
 	entry.Flags = append([]string(nil), msg.Flags...)
-	return engine.stateStore.RecordBackupMessage(ctx, &entry)
+	return engine.stateStore.RecordBackupReplacement(ctx, &entry, previous, false)
 }
