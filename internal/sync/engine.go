@@ -577,118 +577,119 @@ func (engine *SyncEngine) resumeManifestDelivery(ctx context.Context, src plugin
 	return entry, found, true
 }
 
-func (engine *SyncEngine) repairStoredBackup(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, entry *plugins.BackupMessage, found bool, result *SyncResult) (string, bool) {
-	if !engine.repair {
-		return "", false
-	}
-	var supersededLocator string
-	if found {
-		locator, done := engine.checkRepairStoredMessage(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, entry, result)
-		if !done {
-			supersededLocator = locator
-		} else {
-			return "", true
-		}
-	}
-	return engine.scanRepairTarget(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, supersededLocator, result)
+type repairOrigin struct {
+	locator string
+	corrupt bool
 }
 
-func (engine *SyncEngine) checkRepairStoredMessage(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, entry *plugins.BackupMessage, result *SyncResult) (string, bool) {
+func (engine *SyncEngine) repairStoredBackup(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, entry *plugins.BackupMessage, found bool, result *SyncResult) (repairOrigin, bool) {
+	var origin repairOrigin
+	if !engine.repair {
+		return origin, false
+	}
+	if found {
+		var done bool
+		origin, done = engine.checkRepairStoredMessage(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, entry, result)
+		if done {
+			return origin, true
+		}
+	}
+	return origin, engine.scanRepairTarget(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, origin, result)
+}
+
+func (engine *SyncEngine) checkRepairStoredMessage(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, entry *plugins.BackupMessage, result *SyncResult) (repairOrigin, bool) {
 	reader, ok := tgt.(plugins.TargetBackupReader)
 	if !ok {
 		result.Errors = append(result.Errors, fmt.Errorf("target %q does not support verification", tgt.Name()))
-		return "", true
+		return repairOrigin{}, true
 	}
 	stored, readErr := reader.ReadBackupMessage(ctx, entry.Locator)
 	if readErr != nil && !errors.Is(readErr, plugins.ErrBackupMessageMissing) && !errors.Is(readErr, plugins.ErrBackupMessageCorrupt) {
 		result.Errors = append(result.Errors, fmt.Errorf("read stored backup %q: %w", entry.Locator, readErr))
-		return "", true
+		return repairOrigin{}, true
 	}
-	if readErr != nil {
-		if errors.Is(readErr, plugins.ErrBackupMessageCorrupt) {
-			return entry.Locator, false
+	if errors.Is(readErr, plugins.ErrBackupMessageMissing) {
+		return repairOrigin{locator: entry.Locator}, false
+	}
+	if readErr != nil || dedup.ComputeContentHash(stored.Raw) != entry.RawSHA256 || entry.RawSHA256 != contentHash {
+		return repairOrigin{locator: entry.Locator, corrupt: true}, false
+	}
+	if !engine.dryRun {
+		if err := engine.recordDelivery(ctx, src.Name(), stateTarget, identity, msg, contentHash); err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("persist repaired delivery: %w", err))
+			return repairOrigin{}, true
 		}
-		return "", false
 	}
-	if dedup.ComputeContentHash(stored.Raw) == entry.RawSHA256 && entry.RawSHA256 == contentHash {
-		if !engine.dryRun {
-			if err := engine.recordDelivery(ctx, src.Name(), stateTarget, identity, msg, contentHash); err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("persist repaired delivery: %w", err))
-				return "", true
-			}
-		}
-		delivery.seen[identity] = true
-		result.MessagesSkipped++
-		return "", true
-	}
-	return entry.Locator, false
+	delivery.seen[identity] = true
+	result.MessagesSkipped++
+	return repairOrigin{}, true
 }
 
-func (engine *SyncEngine) scanRepairTarget(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash, supersededLocator string, result *SyncResult) (string, bool) {
-	if locator, ok, scanErr := engine.findBackupByHash(ctx, tgt, msg, contentHash); scanErr != nil {
+func (engine *SyncEngine) scanRepairTarget(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, origin repairOrigin, result *SyncResult) bool {
+	locator, ok, scanErr := engine.findBackupByHash(ctx, tgt, msg, contentHash)
+	if scanErr != nil {
 		result.Errors = append(result.Errors, fmt.Errorf("scan target for existing message: %w", scanErr))
-		return "", true
-	} else if ok {
-		if handled := engine.persistRecoveredBackup(ctx, src, tgt, msg, stateTarget, identity, contentHash, locator, supersededLocator, result); handled {
-			return "", true
-		}
-		delivery.seen[identity] = true
-		result.MessagesSkipped++
-		return "", true
+		return true
 	}
-	return supersededLocator, false
-}
-
-func (engine *SyncEngine) persistRecoveredBackup(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, stateTarget, identity, contentHash, locator, supersededLocator string, result *SyncResult) bool {
-	if engine.dryRun {
+	if !ok {
 		return false
 	}
-	if supersededLocator != "" && locator != supersededLocator {
-		if err := engine.stateStore.MarkBackupObjectSuperseded(ctx, stateTarget, supersededLocator, locator); err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("mark repaired original: %w", err))
+	if !engine.dryRun {
+		entry := backupEntry(src, tgt, msg, stateTarget, contentHash, locator)
+		if err := engine.stateStore.RecordBackupReplacement(ctx, &entry, origin.locator, origin.corrupt); err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("persist recovered backup manifest: %w", err))
+			return true
+		}
+		if err := engine.recordDelivery(ctx, src.Name(), stateTarget, identity, msg, contentHash); err != nil {
+			result.Errors = append(result.Errors, fmt.Errorf("persist repaired delivery: %w", err))
 			return true
 		}
 	}
-	if err := engine.stateStore.RecordBackupMessage(ctx, &plugins.BackupMessage{Source: src.Name(), Target: stateTarget, Scope: targetReceiptScope(tgt, msg.UIDScope), Folder: msg.Folder, UID: backupMessageUID(msg, contentHash), Locator: locator, RawSHA256: contentHash, Flags: append([]string(nil), msg.Flags...), InternalDate: msg.InternalDate}); err != nil {
-		result.Errors = append(result.Errors, fmt.Errorf("persist recovered backup manifest: %w", err))
-		return true
-	}
-	if err := engine.recordDelivery(ctx, src.Name(), stateTarget, identity, msg, contentHash); err != nil {
-		result.Errors = append(result.Errors, fmt.Errorf("persist repaired delivery: %w", err))
-		return true
-	}
-	return false
+	delivery.seen[identity] = true
+	result.MessagesSkipped++
+	return true
 }
 
-func (engine *SyncEngine) writeRepairTarget(ctx context.Context, tgt plugins.Target, msg *plugins.Message, contentHash, supersededLocator, stateTarget, locator string, result *SyncResult) bool {
-	if engine.repair && locator != "" {
-		engine.rememberRepairBackup(tgt, msg, contentHash, locator)
+func backupEntry(src plugins.Source, tgt plugins.Target, msg *plugins.Message, stateTarget, contentHash, locator string) plugins.BackupMessage {
+	return plugins.BackupMessage{
+		Source: src.Name(), Target: stateTarget, Scope: targetReceiptScope(tgt, msg.UIDScope),
+		Folder: msg.Folder, UID: backupMessageUID(msg, contentHash), Locator: locator,
+		RawSHA256: contentHash, Flags: append([]string(nil), msg.Flags...), InternalDate: msg.InternalDate,
 	}
-	if supersededLocator != "" && locator != "" && locator != supersededLocator {
-		if err := engine.stateStore.MarkBackupObjectSuperseded(ctx, stateTarget, supersededLocator, locator); err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("mark repaired original: %w", err))
-			return true
-		}
-	}
-	return false
 }
 
-func (engine *SyncEngine) persistWriteDelivery(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, stateTarget, identity, contentHash, locator string, result *SyncResult) bool {
+func (engine *SyncEngine) persistWriteDelivery(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, stateTarget, identity, contentHash, locator string, origin repairOrigin) error {
 	if locator != "" {
-		// The target has already published the copy. Give its locator a bounded
-		// chance to reach SQLite even if cancellation arrived during the write.
-		checkpointCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), manifestCheckpointTimeout)
-		defer cancel()
-		if err := engine.stateStore.RecordBackupMessage(checkpointCtx, &plugins.BackupMessage{Source: src.Name(), Target: stateTarget, Scope: targetReceiptScope(tgt, msg.UIDScope), Folder: msg.Folder, UID: backupMessageUID(msg, contentHash), Locator: locator, RawSHA256: contentHash, Flags: append([]string(nil), msg.Flags...), InternalDate: msg.InternalDate}); err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("persist backup manifest: %w", err))
-			return true
+		entry := backupEntry(src, tgt, msg, stateTarget, contentHash, locator)
+		if err := engine.checkpointWrite(ctx, tgt, msg, &entry, origin); err != nil {
+			return err
 		}
 	}
 	if err := engine.recordDelivery(ctx, src.Name(), stateTarget, identity, msg, contentHash); err != nil {
-		result.Errors = append(result.Errors, fmt.Errorf("persist delivery: %w", err))
-		return true
+		return fmt.Errorf("persist delivery: %w", err)
 	}
-	return false
+	return nil
+}
+
+func (engine *SyncEngine) checkpointWrite(ctx context.Context, tgt plugins.Target, msg *plugins.Message, entry *plugins.BackupMessage, origin repairOrigin) error {
+	if engine.repair {
+		reader, ok := tgt.(plugins.TargetBackupReader)
+		if !ok {
+			return fmt.Errorf("target %q does not support verification", tgt.Name())
+		}
+		if err := checkRepairEntry(ctx, reader, entry); err != nil {
+			return err
+		}
+		engine.rememberRepairBackup(tgt, msg, entry.RawSHA256, entry.Locator)
+	}
+	// The target has already published the copy. Give its locator a bounded
+	// chance to reach SQLite even if cancellation arrived during the write.
+	checkpointCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), manifestCheckpointTimeout)
+	defer cancel()
+	if err := engine.stateStore.RecordBackupReplacement(checkpointCtx, entry, origin.locator, origin.corrupt); err != nil {
+		return fmt.Errorf("persist backup manifest: %w", err)
+	}
+	return nil
 }
 
 func (engine *SyncEngine) syncMessage(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, result *SyncResult) {
@@ -717,7 +718,7 @@ func (engine *SyncEngine) syncMessage(ctx context.Context, src plugins.Source, t
 	if handled {
 		return
 	}
-	supersededLocator, handled := engine.repairStoredBackup(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, &entry, found, result)
+	origin, handled := engine.repairStoredBackup(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, &entry, found, result)
 	if handled {
 		return
 	}
@@ -729,13 +730,11 @@ func (engine *SyncEngine) syncMessage(ctx context.Context, src plugins.Source, t
 			result.Errors = append(result.Errors, fmt.Errorf("write message: %w", err))
 			return
 		}
-		if engine.writeRepairTarget(ctx, tgt, msg, contentHash, supersededLocator, stateTarget, locator, result) {
-			return
-		}
 	}
 	result.MessagesWritten++
 	if !engine.dryRun {
-		if engine.persistWriteDelivery(ctx, src, tgt, msg, stateTarget, identity, contentHash, locator, result) {
+		if err := engine.persistWriteDelivery(ctx, src, tgt, msg, stateTarget, identity, contentHash, locator, origin); err != nil {
+			result.Errors = append(result.Errors, err)
 			return
 		}
 	}
@@ -769,7 +768,8 @@ func (engine *SyncEngine) recordBackupAlias(ctx context.Context, src plugins.Sou
 	if !found {
 		return nil
 	}
-	return engine.stateStore.RecordBackupMessage(ctx, &plugins.BackupMessage{Source: src.Name(), Target: plugins.TargetStateKey(tgt), Scope: targetReceiptScope(tgt, msg.UIDScope), Folder: msg.Folder, UID: backupMessageUID(msg, rawHash), Locator: entry.Locator, RawSHA256: rawHash, Flags: append([]string(nil), msg.Flags...), InternalDate: msg.InternalDate})
+	alias := backupEntry(src, tgt, msg, stateTarget, rawHash, entry.Locator)
+	return engine.stateStore.RecordBackupMessage(ctx, &alias)
 }
 
 func backupMessageUID(msg *plugins.Message, rawHash string) string {

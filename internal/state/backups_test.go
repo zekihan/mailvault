@@ -28,6 +28,40 @@ func TestBackupMessageManifestPreservesSourceIdentityAndMetadata(t *testing.T) {
 	}
 }
 
+func TestBackupReplacementOnlyMovesMatchingAliases(t *testing.T) {
+	ctx := t.Context()
+	store, err := NewStore(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	original := plugins.BackupMessage{Source: "main", Target: "archive", UID: "1", Locator: "original", RawSHA256: "hash"}
+	aliases := []plugins.BackupMessage{
+		{Source: "alias", Target: "archive", UID: "2", Locator: "original", RawSHA256: "hash"},
+		{Source: "alias", Target: "other", UID: "3", Locator: "original", RawSHA256: "hash"},
+		{Source: "alias", Target: "archive", UID: "4", Locator: "distinct", RawSHA256: "hash"},
+		{Source: "alias", Target: "archive", UID: "5", Locator: "original", RawSHA256: "other"},
+	}
+	for _, entry := range append(aliases, original) {
+		if err := store.RecordBackupMessage(ctx, &entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replacement := original
+	replacement.Locator = "replacement"
+	if err := store.RecordBackupReplacement(ctx, &replacement, original.Locator, true); err != nil {
+		t.Fatal(err)
+	}
+	aliases[0].Locator = replacement.Locator
+	for i := range aliases {
+		want := &aliases[i]
+		got, found, err := store.FindBackupMessage(ctx, want.Source, want.Target, want.Scope, want.Folder, want.UID)
+		if err != nil || !found || got.Locator != want.Locator {
+			t.Fatalf("alias %s: locator=%q found=%t err=%v, want %q", want.UID, got.Locator, found, err, want.Locator)
+		}
+	}
+}
+
 func TestBackupMessagesByHashFiltersOrdersAndUsesIndex(t *testing.T) {
 	ctx := t.Context()
 	path := filepath.Join(t.TempDir(), "state.db")
