@@ -555,26 +555,37 @@ func (engine *SyncEngine) resumeExistingDelivery(ctx context.Context, src plugin
 	return true
 }
 
-func (engine *SyncEngine) resumeManifestDelivery(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, result *SyncResult) (plugins.BackupMessage, bool, bool) {
-	entry, found, err := engine.stateStore.FindBackupMessage(ctx, src.Name(), stateTarget, targetReceiptScope(tgt, msg.UIDScope), msg.Folder, backupMessageUID(msg, contentHash))
-	if err != nil {
-		result.Errors = append(result.Errors, fmt.Errorf("find backup manifest entry: %w", err))
-		return entry, found, true
+func (engine *SyncEngine) resumeManifestDelivery(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, result *SyncResult) bool {
+	if engine.repair {
+		return false
 	}
-	// The manifest commits after the target write and before the receipts.
-	// Resume a matching delivery from that checkpoint rather than writing it again.
-	if engine.repair || !found || entry.Locator == "" || entry.RawSHA256 != contentHash {
-		return entry, found, false
+	// A target write can reach the manifest before its delivery receipt. A
+	// retry may encounter another UID for the same copy first.
+	alias := backupEntry(src, tgt, msg, stateTarget, contentHash, "")
+	stored, found, err := engine.findBackupAlias(ctx, tgt, &alias, identity, false)
+	if err != nil {
+		result.Errors = append(result.Errors, err)
+		return true
+	}
+	if !found {
+		return false
 	}
 	if !engine.dryRun {
+		if !sameBackupKey(&stored, &alias) {
+			alias.Locator = stored.Locator
+			if err := engine.stateStore.RecordBackupMessage(ctx, &alias); err != nil {
+				result.Errors = append(result.Errors, fmt.Errorf("persist resumed backup alias: %w", err))
+				return true
+			}
+		}
 		if err := engine.recordDelivery(ctx, src.Name(), stateTarget, identity, msg, contentHash); err != nil {
 			result.Errors = append(result.Errors, fmt.Errorf("persist resumed delivery: %w", err))
-			return entry, found, true
+			return true
 		}
 	}
 	delivery.seen[identity] = true
 	result.MessagesSkipped++
-	return entry, found, true
+	return true
 }
 
 type repairOrigin struct {
@@ -582,14 +593,19 @@ type repairOrigin struct {
 	corrupt bool
 }
 
-func (engine *SyncEngine) repairStoredBackup(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, entry *plugins.BackupMessage, found bool, result *SyncResult) (repairOrigin, bool) {
+func (engine *SyncEngine) repairStoredBackup(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, delivery *targetDelivery, stateTarget, identity, contentHash string, result *SyncResult) (repairOrigin, bool) {
 	var origin repairOrigin
 	if !engine.repair {
 		return origin, false
 	}
+	entry, found, err := engine.stateStore.FindBackupMessage(ctx, src.Name(), stateTarget, targetReceiptScope(tgt, msg.UIDScope), msg.Folder, backupMessageUID(msg, contentHash))
+	if err != nil {
+		result.Errors = append(result.Errors, fmt.Errorf("find backup manifest entry: %w", err))
+		return origin, true
+	}
 	if found {
 		var done bool
-		origin, done = engine.checkRepairStoredMessage(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, entry, result)
+		origin, done = engine.checkRepairStoredMessage(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, &entry, result)
 		if done {
 			return origin, true
 		}
@@ -714,11 +730,10 @@ func (engine *SyncEngine) syncMessage(ctx context.Context, src plugins.Source, t
 	if engine.resumeExistingDelivery(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, result) {
 		return
 	}
-	entry, found, handled := engine.resumeManifestDelivery(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, result)
-	if handled {
+	if engine.resumeManifestDelivery(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, result) {
 		return
 	}
-	origin, handled := engine.repairStoredBackup(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, &entry, found, result)
+	origin, handled := engine.repairStoredBackup(ctx, src, tgt, msg, delivery, stateTarget, identity, contentHash, result)
 	if handled {
 		return
 	}
@@ -749,27 +764,43 @@ func (engine *SyncEngine) recordDelivery(ctx context.Context, sourceName, stateT
 }
 
 func (engine *SyncEngine) recordBackupAlias(ctx context.Context, src plugins.Source, tgt plugins.Target, msg *plugins.Message, rawHash string) error {
-	stateTarget := plugins.TargetStateKey(tgt)
-	entries, err := engine.stateStore.BackupMessagesByHash(ctx, stateTarget, rawHash)
-	if err != nil {
-		return fmt.Errorf("find existing backup locations: %w", err)
-	}
+	alias := backupEntry(src, tgt, msg, plugins.TargetStateKey(tgt), rawHash, "")
 	identity := targetDeliveryIdentity(tgt, msg, "hash:"+rawHash)
-	var entry plugins.BackupMessage
-	found := false
+	stored, found, err := engine.findBackupAlias(ctx, tgt, &alias, identity, true)
+	if err != nil || !found {
+		return err
+	}
+	alias.Locator = stored.Locator
+	return engine.stateStore.RecordBackupMessage(ctx, &alias)
+}
+
+func sameBackupKey(first, second *plugins.BackupMessage) bool {
+	return first.Target == second.Target && first.Scope == second.Scope && first.Source == second.Source &&
+		first.Folder == second.Folder && first.UID == second.UID
+}
+
+func (engine *SyncEngine) findBackupAlias(ctx context.Context, tgt plugins.Target, alias *plugins.BackupMessage, identity string, delivered bool) (plugins.BackupMessage, bool, error) {
+	entries, err := engine.stateStore.BackupMessagesByHash(ctx, alias.Target, alias.RawSHA256)
+	if err != nil {
+		return plugins.BackupMessage{}, false, fmt.Errorf("find existing backup locations: %w", err)
+	}
+	var best *plugins.BackupMessage
 	for i := range entries {
 		candidate := &entries[i]
-		if targetDeliveryIdentity(tgt, &plugins.Message{Folder: candidate.Folder}, "hash:"+rawHash) == identity {
-			entry = *candidate
-			found = true
-			break
+		if !matchesBackupPlacement(tgt, alias, candidate, identity, delivered) {
+			continue
+		}
+		if sameBackupKey(candidate, alias) {
+			return *candidate, true, nil
+		}
+		if best == nil || (best.Scope != alias.Scope && candidate.Scope == alias.Scope) {
+			best = candidate
 		}
 	}
-	if !found {
-		return nil
+	if best == nil {
+		return plugins.BackupMessage{}, false, nil
 	}
-	alias := backupEntry(src, tgt, msg, stateTarget, rawHash, entry.Locator)
-	return engine.stateStore.RecordBackupMessage(ctx, &alias)
+	return *best, true, nil
 }
 
 func backupMessageUID(msg *plugins.Message, rawHash string) string {
@@ -790,19 +821,8 @@ func (engine *SyncEngine) findBackupByHash(ctx context.Context, tgt plugins.Targ
 	}
 	index, loaded := engine.repairCache[tgt.Name()]
 	if !loaded {
-		index = make(map[string]string)
-		err := plugins.WalkBackupMessages(ctx, reader, func(entry plugins.BackupMessage) error {
-			stored, err := reader.ReadBackupMessage(ctx, entry.Locator)
-			if err != nil {
-				if errors.Is(err, plugins.ErrBackupMessageMissing) || errors.Is(err, plugins.ErrBackupMessageCorrupt) {
-					return nil
-				}
-				return fmt.Errorf("read %q: %w", entry.Locator, err)
-			}
-			storedHash := dedup.ComputeContentHash(stored.Raw)
-			index[targetDeliveryIdentity(tgt, stored, "hash:"+storedHash)] = entry.Locator
-			return nil
-		})
+		var err error
+		index, err = buildRepairIndex(ctx, tgt, reader)
 		if err != nil {
 			engine.repairCacheMu.Unlock()
 			return "", false, err
@@ -813,6 +833,29 @@ func (engine *SyncEngine) findBackupByHash(ctx context.Context, tgt plugins.Targ
 	locator, found := index[identity]
 	engine.repairCacheMu.Unlock()
 	return locator, found, nil
+}
+
+func buildRepairIndex(ctx context.Context, tgt plugins.Target, reader plugins.TargetBackupReader) (map[string]string, error) {
+	index := make(map[string]string)
+	err := plugins.WalkBackupMessages(ctx, reader, func(entry plugins.BackupMessage) error {
+		stored, err := reader.ReadBackupMessage(ctx, entry.Locator)
+		if err != nil {
+			if errors.Is(err, plugins.ErrBackupMessageMissing) || errors.Is(err, plugins.ErrBackupMessageCorrupt) {
+				return nil
+			}
+			return fmt.Errorf("read %q: %w", entry.Locator, err)
+		}
+		if matcher, ok := tgt.(backupFolderMatcher); ok && !matcher.BackupLocatorMatchesFolder(entry.Locator, stored.Folder) {
+			return nil
+		}
+		storedHash := dedup.ComputeContentHash(stored.Raw)
+		index[targetDeliveryIdentity(tgt, stored, "hash:"+storedHash)] = entry.Locator
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return index, nil
 }
 
 func (engine *SyncEngine) rememberRepairBackup(tgt plugins.Target, msg *plugins.Message, hash, locator string) {
