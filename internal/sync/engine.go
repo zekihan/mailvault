@@ -232,10 +232,14 @@ func WithUntil(until int64) SyncOption {
 }
 
 func newRunStats(engine *SyncEngine) *SyncStats {
+	var pairs int
+	for _, pair := range engine.config.Pairs {
+		pairs += len(pair.Targets)
+	}
 	return &SyncStats{
 		TotalSources: len(engine.sources),
 		TotalTargets: len(engine.targets),
-		TotalPairs:   len(engine.config.Pairs),
+		TotalPairs:   pairs,
 		StartTime:    time.Now(),
 		Results:      make([]SyncResult, 0),
 	}
